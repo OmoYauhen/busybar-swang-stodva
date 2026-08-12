@@ -47,6 +47,31 @@ From `swang-stodva-app/src/telemetry/`:
   amps×5 (u16 A), motor temp (i8 °C, signed), assist level (u8), brake (u8
   bool), lights (u8 bool).
 
+## What the initial scoping missed
+
+An earlier draft of this plan assumed BLE central would need new IPC opcodes
+between the STM32U595 and the SiWG917. Submodule init + reading the code proved
+that wrong — the busybar app calls the RSI BLE SDK **directly** in-process
+(`applications/services/ble/worker/**/*.c` all `#include "rsi_ble_apis.h"` and
+invoke SDK functions without a command-engine hop). And the NWP config
+(`targets/f64/config/ble_config.h`) already provisions one central slot:
+
+```c
+#define RSI_BLE_MAX_NBR_PERIPHERALS 1
+#define RSI_BLE_MAX_NBR_CENTRALS    1
+```
+
+Plus scan/connection-interval defaults are all there (`LE_SCAN_INTERVAL 0x0100`,
+`RSI_BLE_SCAN_TYPE SCAN_TYPE_ACTIVE`, `CONNECTION_INTERVAL_MIN/MAX 0x00A0`).
+There's even a leftover Silabs test constant `RSI_REMOTE_DEVICE_NAME "Note10"`
+that used to scan for a Samsung Note 10.
+
+So the whole NWP/IPC/config layer is ready today. Central APIs available and
+unused so far: `rsi_ble_start_scanning`, `rsi_ble_connect_with_params`,
+`rsi_ble_disconnect`, `rsi_ble_get_profiles_async`,
+`rsi_ble_get_char_services_async`, plus the `rsi_ble_event_adv_report` and
+`rsi_ble_event_att_value` callbacks.
+
 ## Layered work plan
 
 ### 0. Scaffolding (this commit)
@@ -56,45 +81,51 @@ From `swang-stodva-app/src/telemetry/`:
   in the `f20`/`f21`/`f22` provides list.
 - [x] This roadmap doc.
 
-### 1. NWP-side central mode
-- [ ] Confirm the SiWG917 firmware in `lib/wiseconnect_extra/connectivity_firmware`
-  is compiled with `RSI_BLE_MAX_NBR_MASTERS`/central role enabled. If not,
-  rebuild with central mode on.
-- [ ] Verify `rsi_ble_start_scanning` / `rsi_ble_connect` /
-  `rsi_ble_get_profiles_async` / `rsi_ble_att_read` /
-  `rsi_ble_notification` callbacks are reachable from the current NWP image.
+### 1. Central-side BLE client (in-app, no IPC needed)
+- [ ] New module — either in the swang_stodva app or under
+  `applications/services/ble/worker/client/` for reuse — that owns the state
+  machine: scanning → connecting → discovering → subscribed → running.
+- [ ] Register `rsi_ble_event_adv_report` callback. Filter reports by
+  advertised name `swang-stodva`.
+- [ ] On match: stop scanning, call `rsi_ble_connect_with_params()`.
+- [ ] On `rsi_ble_event_enhance_conn_status_t`: `rsi_ble_get_profiles_async()`
+  → find service `57430001-9a43-11e5-a58f-0002a5d5c51b`.
+- [ ] Discover chars via `rsi_ble_get_char_services_async()` → find
+  characteristic `57430002-…`. Discover its CCCD descriptor.
+- [ ] Write `0x0001` to the CCCD to enable notifications.
+- [ ] Register `rsi_ble_event_att_value` (indication/notification callback);
+  parse the 14-byte telemetry packet in the handler.
+- [ ] Handle disconnect → retry with backoff → back to scanning.
 
-### 2. IPC opcodes
-Extend `applications/services/ble/ble_command_engine.c` +
-`ble_system_command.c` with:
-- [ ] `scan_start(filter_name?)` / `scan_stop` — outbound commands.
-- [ ] `connect(addr, addr_type)` / `disconnect` — outbound.
-- [ ] `discover_services` / `subscribe_char(handle)` — outbound.
-- [ ] `scan_report(addr, name, rssi, adv_data)` — inbound async event.
-- [ ] `connection_state(state, reason)` — inbound async event.
-- [ ] `notification(handle, data)` — inbound async event.
-
-### 3. Central-side BLE worker
-- [ ] New worker under `applications/services/ble/worker/` (or new file
-  hierarchy) that mirrors the existing peripheral worker's state machine but
-  for a central role: scanning → connecting → discovering → subscribed.
-- [ ] Emit decoded events to a public API the swang-stodva app consumes.
-
-### 4. App: display + interaction
+### 2. App: display + interaction
 - [ ] Render on the 72×16 front matrix: a bar readout, e.g. `"42 KM/H"` in
   large digits, or a scrolling "speed | battery | power" sequence.
 - [ ] Render on the 160×80 rear OLED: full dashboard (speed, SoC%, power W,
   V, A, motor temp °C, assist level, brake/lights icons).
-- [ ] Wire the BLE central worker: start scan on app entry, filter for
-  name `swang-stodva`, auto-connect and subscribe on match, auto-reconnect
-  on disconnect.
+- [ ] Show connection state before first packet lands (searching / connecting
+  / stale — no-frames-for-Xs).
 - [ ] Handle back button → return to apps menu.
 
-### 5. Nice-to-haves (later)
-- [ ] Settings page: pick which SW102 to pair with (address + name).
+### 3. Nice-to-haves (later)
+- [ ] Settings page: pick which SW102 to pair with (address + name), in case
+  more than one is in range.
+- [ ] Persist last-seen SW102 address; skip the scan phase on next start.
 - [ ] Reconnect + retry backoff.
 - [ ] Log ride to storage (odometer, avg speed) — Busy Bar has SD.
 - [ ] Expose live telemetry via Busy Bar's MQTT bridge for HA integration.
+
+## Coexistence with the existing peripheral role
+
+Because `RSI_BLE_MAX_NBR_PERIPHERALS = 1` and `RSI_BLE_MAX_NBR_CENTRALS = 1`,
+the busybar can simultaneously:
+
+- keep advertising to phones (existing `applications/services/ble/`), AND
+- connect outward to the SW102 as central (this project).
+
+The two roles share the RSI event dispatch, so any new callbacks the client
+module registers have to co-exist with the existing peripheral ones. If they
+collide (e.g. two consumers of `rsi_ble_event_att_value`), we'll need a small
+event-router. First implementation can keep it simple and see what breaks.
 
 ## Reference
 
