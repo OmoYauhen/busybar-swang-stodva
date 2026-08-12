@@ -1,0 +1,10 @@
+App(
+    appid="swang_stodva",
+    name="swang-stodva",
+    apptype=FlipperAppType.APP,
+    order=30,
+    entry_point="swang_stodva_app",
+    requires=["gui", "apps_menu"],
+    stack_size=4 * 1024,
+    targets=["f20", "f21", "f22"],
+)

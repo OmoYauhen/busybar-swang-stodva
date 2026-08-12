@@ -9,6 +9,7 @@ App(
         "power_on",
         "clock",
         "settings_menu",
+        "swang_stodva",
     ],
     targets=["f20", "f21", "f22"],
 )
